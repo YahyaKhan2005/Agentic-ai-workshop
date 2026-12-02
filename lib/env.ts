@@ -6,15 +6,10 @@ function isPlaceholder(val: string | undefined): boolean {
 }
 
 /**
- * Reads an env var from process.env, falling back to .env.local or lib/.env.local
- * if Next.js hasn't been restarted since the file was created/edited or still holds a placeholder.
+ * Reads an env var, prioritizing .env.local / lib/.env.local so edits to .env.local
+ * take effect immediately even if an older key is set in Windows environment variables.
  */
 export function getEnvVar(name: string): string | undefined {
-  const fromProcess = process.env[name]?.trim();
-  if (fromProcess && !isPlaceholder(fromProcess)) {
-    return fromProcess;
-  }
-
   for (const rel of [".env.local", "lib/.env.local"]) {
     try {
       const fullPath = path.resolve(/*turbopackIgnore: true*/ process.cwd(), rel);
@@ -38,5 +33,11 @@ export function getEnvVar(name: string): string | undefined {
       // Ignore file read errors
     }
   }
+
+  const fromProcess = process.env[name]?.trim();
+  if (fromProcess && !isPlaceholder(fromProcess)) {
+    return fromProcess;
+  }
+
   return undefined;
 }

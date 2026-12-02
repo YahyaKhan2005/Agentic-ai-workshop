@@ -6,6 +6,7 @@ import {
   type SourceConfig,
 } from "@/config/sources";
 import { mapWithConcurrency } from "./concurrency";
+import { buildFallbackOpportunities } from "./fallback-extractor";
 import {
   extractOpportunitiesWithGemini,
   GeminiApiError,
@@ -124,12 +125,41 @@ export async function runRadarPipeline(
         ? input.categories
         : [];
 
-    const understood = await understandUserWithGemini(
-      input.lookingFor,
-      input.profile,
-      requestedCategories,
-      todayIso
-    );
+    let understood;
+    try {
+      understood = await understandUserWithGemini(
+        input.lookingFor,
+        input.profile,
+        requestedCategories,
+        todayIso
+      );
+    } catch (err) {
+      if (err instanceof GeminiApiError && (err.status === 401 || err.status === 402)) {
+        throw err;
+      }
+      console.warn("[Step 1 - Understand] LLM unavailable/rate-limited, using keyword fallback:", err);
+      const fallbackKeywords = Array.from(
+        new Set(
+          `${input.lookingFor} ${input.profile}`
+            .toLowerCase()
+            .split(/[^a-z0-9+#.]+/)
+            .filter((w) => w.length >= 3)
+        )
+      ).slice(0, 7);
+      understood = {
+        categories:
+          requestedCategories.length > 0 ? requestedCategories : ALL_CATEGORIES,
+        keywords: fallbackKeywords.length > 0 ? fallbackKeywords : [input.lookingFor],
+        skills: fallbackKeywords,
+        level: "undergraduate",
+        location_preference: "any",
+        search_queries: [
+          `${input.lookingFor} India apply`,
+          `${input.lookingFor} registration open`,
+          `${input.lookingFor} 2026 2027`,
+        ],
+      };
+    }
 
     console.log("[Step 1 - Understand] Keywords:", understood.keywords);
     console.log("[Step 1 - Understand] Search queries:", understood.search_queries);
@@ -320,7 +350,8 @@ export async function runRadarPipeline(
           text: page.text,
           sourceName: src ? src.name : extractDomain(url) || "Web",
         };
-      });
+      })
+      .slice(0, 8);
 
     // STEP 5 - EXTRACT AND MATCH (Gemini, max 4 in parallel)
     emit({
@@ -329,6 +360,7 @@ export async function runRadarPipeline(
       message: `Extracting and matching opportunities from ${pagesToExtract.length} pages...`,
     });
 
+    let lastLlmError: GeminiApiError | null = null;
     const extractedPerPage = await mapWithConcurrency(
       pagesToExtract,
       4,
@@ -347,16 +379,38 @@ export async function runRadarPipeline(
           );
           return opps;
         } catch (err) {
-          if (err instanceof GeminiApiError && (err.status === 401 || err.status === 429)) {
-            throw err;
+          if (err instanceof GeminiApiError) {
+            lastLlmError = err;
+            if (err.status === 401 || err.status === 402) {
+              throw err;
+            }
           }
-          console.warn(`[Step 5 - Extract] Failed on ${item.url}:`, err);
+          console.warn(`[Step 5 - Extract] Skipping ${item.url} due to error:`, err);
           return [] as Opportunity[];
         }
       }
     );
 
     const allExtracted = extractedPerPage.flat();
+    const llmErr = lastLlmError as GeminiApiError | null;
+    if (allExtracted.length === 0 && llmErr) {
+      if (llmErr.status === 401 || llmErr.status === 402) {
+        throw llmErr;
+      }
+      console.warn(
+        "[Step 5 - Fallback] LLM rate-limited across all pages; building opportunities from live TinyFish data..."
+      );
+      allExtracted.push(
+        ...buildFallbackOpportunities(
+          searchResults,
+          pagesToExtract.map((p) => ({
+            ...p,
+            title: pages.get(p.url)?.title,
+          })),
+          understood.keywords
+        )
+      );
+    }
 
     // STEP 6 - VALIDATE AND RANK (in code, not AI)
     const activeOpportunities: Opportunity[] = [];

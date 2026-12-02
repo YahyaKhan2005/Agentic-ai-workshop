@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { ALL_CATEGORIES, type OpportunityCategory } from "@/config/sources";
+import { Semaphore } from "./concurrency";
 import { getEnvVar } from "./env";
 import type { TinyFishSearchResult } from "./tinyfish";
 import type { Opportunity, UnderstoodProfile } from "./types";
@@ -7,6 +8,10 @@ import type { Opportunity, UnderstoodProfile } from "./types";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const DEFAULT_OPENROUTER_MODEL = "openrouter/free";
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
+
+// Free-tier OpenRouter & Gemini models have strict RPM limits; cap concurrency at 2.
+const openRouterLimiter = new Semaphore(2);
+const geminiLimiter = new Semaphore(2);
 
 export class GeminiApiError extends Error {
   constructor(
@@ -18,25 +23,38 @@ export class GeminiApiError extends Error {
   }
 }
 
-function getOpenRouterConfig(): { apiKey: string; model: string } | null {
-  const apiKey = getEnvVar("OPENROUTER_API_KEY");
-  if (!apiKey || apiKey === "your_openrouter_api_key_here") {
-    return null;
+function parseKeyList(...envNames: string[]): string[] {
+  const keys: string[] = [];
+  for (const name of envNames) {
+    const raw = getEnvVar(name);
+    if (!raw) continue;
+    for (const part of raw.split(",")) {
+      const k = part.trim();
+      if (k && !/^your_.*_here$/i.test(k) && !keys.includes(k)) {
+        keys.push(k);
+      }
+    }
   }
-  const model = getEnvVar("OPENROUTER_MODEL") || DEFAULT_OPENROUTER_MODEL;
-  return { apiKey, model };
+  return keys;
 }
 
-function getGeminiClient(): { ai: GoogleGenAI; model: string } {
-  const apiKey = getEnvVar("GEMINI_API_KEY");
-  if (!apiKey || apiKey === "your_gemini_api_key_here") {
+function getOpenRouterConfig(): { apiKeys: string[]; model: string } | null {
+  const apiKeys = parseKeyList("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY");
+  if (apiKeys.length === 0) return null;
+  const model = getEnvVar("OPENROUTER_MODEL") || DEFAULT_OPENROUTER_MODEL;
+  return { apiKeys, model };
+}
+
+function getGeminiConfig(): { apiKeys: string[]; model: string } {
+  const apiKeys = parseKeyList("GEMINI_API_KEYS", "GEMINI_API_KEY");
+  if (apiKeys.length === 0) {
     throw new GeminiApiError(
       "Your LLM API key looks wrong (set OPENROUTER_API_KEY or GEMINI_API_KEY in .env.local)",
       401
     );
   }
   const model = getEnvVar("GEMINI_MODEL") || DEFAULT_GEMINI_MODEL;
-  return { ai: new GoogleGenAI({ apiKey }), model };
+  return { apiKeys, model };
 }
 
 function parseLlmJson<T>(rawText: string): T {
@@ -65,119 +83,211 @@ function parseLlmJson<T>(rawText: string): T {
   }
 }
 
+let openRouterKeyIdx = 0;
+let geminiKeyIdx = 0;
+
 async function generateJsonWithOpenRouter<T>(
   prompt: string,
-  apiKey: string,
+  apiKeys: string[],
   model: string
 ): Promise<T> {
-  const callOpenRouter = async (): Promise<Response> =>
-    fetch(OPENROUTER_CHAT_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:3000",
-        "X-Title": "Opportunity Radar",
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a precise JSON extraction assistant. Always respond with valid raw JSON only—no markdown fences, no commentary.",
+  return openRouterLimiter.run(async () => {
+    const startIdx = openRouterKeyIdx % apiKeys.length;
+    let lastError: GeminiApiError | null = null;
+
+    for (let offset = 0; offset < apiKeys.length; offset++) {
+      const idx = (startIdx + offset) % apiKeys.length;
+      const apiKey = apiKeys[idx];
+
+      const callOpenRouter = async (): Promise<Response> =>
+        fetch(OPENROUTER_CHAT_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "http://localhost:3000",
+            "X-Title": "Opportunity Radar",
           },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.2,
-      }),
-      signal: AbortSignal.timeout(90_000),
-    });
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "You are a precise JSON extraction assistant. Always respond with valid raw JSON only—no markdown fences, no commentary.",
+              },
+              { role: "user", content: prompt },
+            ],
+            temperature: 0.2,
+          }),
+          signal: AbortSignal.timeout(90_000),
+        });
 
-  let res = await callOpenRouter();
-  if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
-    console.warn(`[OpenRouter] Transient status ${res.status}; retrying in 2s...`);
-    await new Promise((r) => setTimeout(r, 2_000));
-    res = await callOpenRouter();
-  }
+      const retryDelaysMs = apiKeys.length > 1 ? [2_000] : [3_000, 6_000, 10_000];
+      let res = await callOpenRouter();
 
-  if (!res.ok) {
-    if (res.status === 401 || res.status === 403) {
-      throw new GeminiApiError("Your OpenRouter API key looks wrong", res.status);
-    }
-    if (res.status === 402) {
-      throw new GeminiApiError("OpenRouter credits exhausted", res.status);
-    }
-    if (res.status === 429) {
-      throw new GeminiApiError("Too many requests, wait a minute", res.status);
-    }
-    throw new GeminiApiError(
-      `OpenRouter is temporarily busy (${res.status}). Please try again in a moment.`,
-      res.status
-    );
-  }
+      for (const delay of retryDelaysMs) {
+        if (
+          res.status !== 429 &&
+          res.status !== 502 &&
+          res.status !== 503 &&
+          res.status !== 504
+        ) {
+          break;
+        }
+        if (res.status === 429) {
+          const peekBody = await res.clone().text().catch(() => "");
+          if (peekBody.includes("free-models-per-day")) {
+            lastError = new GeminiApiError(
+              "OpenRouter daily free limit (50 requests/day) reached. Use GEMINI_API_KEY in .env.local or add credits on OpenRouter.",
+              429
+            );
+            break;
+          }
+        }
+        console.warn(
+          `[OpenRouter] Key #${idx + 1} hit ${res.status}; retrying in ${delay / 1000}s...`
+        );
+        await new Promise((r) => setTimeout(r, delay));
+        res = await callOpenRouter();
+      }
 
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const rawText = data?.choices?.[0]?.message?.content?.trim() ?? "";
-  if (!rawText) {
-    throw new Error("Empty OpenRouter response");
-  }
-  return parseLlmJson<T>(rawText);
+      if (res.ok) {
+        openRouterKeyIdx = (idx + 1) % apiKeys.length;
+        const data = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const rawText = data?.choices?.[0]?.message?.content?.trim() ?? "";
+        if (!rawText) {
+          throw new Error("Empty OpenRouter response");
+        }
+        return parseLlmJson<T>(rawText);
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        lastError = new GeminiApiError("Your OpenRouter API key looks wrong", res.status);
+      } else if (res.status === 402) {
+        lastError = new GeminiApiError("OpenRouter credits exhausted", res.status);
+      } else if (res.status === 429 && !lastError) {
+        lastError = new GeminiApiError("OpenRouter: Too many requests, wait a minute", res.status);
+      } else if (!lastError) {
+        lastError = new GeminiApiError(
+          `OpenRouter is temporarily busy (${res.status}). Please try again in a moment.`,
+          res.status
+        );
+      }
+
+      if (offset < apiKeys.length - 1) {
+        console.warn(`[OpenRouter] Rotating from key #${idx + 1} to next key...`);
+      }
+    }
+
+    throw lastError ?? new GeminiApiError("OpenRouter request failed", 500);
+  });
 }
 
 async function generateJson<T>(prompt: string): Promise<T> {
   const openRouter = getOpenRouterConfig();
   if (openRouter) {
-    return generateJsonWithOpenRouter<T>(prompt, openRouter.apiKey, openRouter.model);
-  }
-
-  const { ai, model } = getGeminiClient();
-
-  const callModel = async () => {
-    const response = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-      },
-    });
-    const rawText = response.text?.trim() ?? "";
-    if (!rawText) {
-      throw new Error("Empty Gemini response");
-    }
-    return parseLlmJson<T>(rawText);
-  };
-
-  try {
-    return await callModel();
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("503") || msg.includes("UNAVAILABLE")) {
-      console.warn("[Gemini] Model temporarily unavailable (503); retrying in 2s...");
-      await new Promise((r) => setTimeout(r, 2_000));
-      try {
-        return await callModel();
-      } catch (retryErr: unknown) {
-        const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-        if (retryMsg.includes("503") || retryMsg.includes("UNAVAILABLE")) {
-          throw new GeminiApiError(
-            "Gemini is temporarily busy (503). Please try again in a moment.",
-            503
-          );
-        }
-        throw retryErr;
+    try {
+      return await generateJsonWithOpenRouter<T>(prompt, openRouter.apiKeys, openRouter.model);
+    } catch (err) {
+      const hasGemini = parseKeyList("GEMINI_API_KEYS", "GEMINI_API_KEY").length > 0;
+      if (hasGemini && err instanceof GeminiApiError && (err.status === 429 || (err.status ?? 0) >= 500)) {
+        console.warn("[LLM] OpenRouter rate-limited/unavailable; falling back to Gemini...");
+      } else {
+        throw err;
       }
     }
-    if (msg.includes("401") || msg.includes("403") || msg.includes("API_KEY_INVALID")) {
-      throw new GeminiApiError("Your Gemini API key looks wrong", 401);
+  }
+
+  const { apiKeys, model } = getGeminiConfig();
+
+  return geminiLimiter.run(async () => {
+    const startIdx = geminiKeyIdx % apiKeys.length;
+    let lastErr: unknown;
+
+    for (let offset = 0; offset < apiKeys.length; offset++) {
+      const idx = (startIdx + offset) % apiKeys.length;
+      const ai = new GoogleGenAI({ apiKey: apiKeys[idx] });
+
+      const callModel = async () => {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+          },
+        });
+        const rawText = response.text?.trim() ?? "";
+        if (!rawText) {
+          throw new Error("Empty Gemini response");
+        }
+        return parseLlmJson<T>(rawText);
+      };
+
+      const retryDelaysMs = apiKeys.length > 1 ? [2_000] : [4_000, 8_000, 15_000];
+      let succeeded = false;
+
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+        try {
+          const result = await callModel();
+          geminiKeyIdx = (idx + 1) % apiKeys.length;
+          succeeded = true;
+          return result;
+        } catch (err: unknown) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = (err as { status?: number })?.status;
+          if (status === 401 || status === 403 || msg.includes("API_KEY_INVALID")) {
+            lastErr = new GeminiApiError("Your Gemini API key looks wrong", 401);
+            break;
+          }
+
+          if (
+            (status === 429 || msg.includes("RESOURCE_EXHAUSTED")) &&
+            (msg.includes("PerDay") || msg.includes("free_tier_requests"))
+          ) {
+            lastErr = new GeminiApiError("Gemini: Too many requests, wait a minute", 429);
+            break;
+          }
+
+          const isTransient =
+            status === 429 ||
+            status === 503 ||
+            msg.includes("RESOURCE_EXHAUSTED") ||
+            msg.includes("UNAVAILABLE");
+
+          if (isTransient && attempt < retryDelaysMs.length) {
+            const delay = retryDelaysMs[attempt];
+            console.warn(
+              `[Gemini] Key #${idx + 1} hit transient rate-limit/503; retrying in ${delay / 1000}s...`
+            );
+            await new Promise((r) => setTimeout(r, delay));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (!succeeded && offset < apiKeys.length - 1) {
+        console.warn(`[Gemini] Rotating from key #${idx + 1} to next key...`);
+      }
+    }
+
+    if (lastErr instanceof GeminiApiError) throw lastErr;
+    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+    if (msg.includes("503") || msg.includes("UNAVAILABLE")) {
+      throw new GeminiApiError(
+        "Gemini is temporarily busy (503). Please try again in a moment.",
+        503
+      );
     }
     if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
-      throw new GeminiApiError("Too many requests, wait a minute", 429);
+      throw new GeminiApiError("Gemini: Too many requests, wait a minute", 429);
     }
-    throw err;
-  }
+    throw lastErr;
+  });
 }
 
 export async function understandUserWithGemini(

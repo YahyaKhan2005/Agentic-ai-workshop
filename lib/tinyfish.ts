@@ -7,7 +7,6 @@ const TINYFISH_FETCH_URL = "https://api.fetch.tinyfish.ai";
 const SEARCH_TIMEOUT_MS = 15_000;
 const FETCH_TIMEOUT_MS = 150_000;
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const RETRY_429_DELAY_MS = 3_000;
 
 // Max 4 parallel TinyFish calls across search and fetch
 const tinyfishLimiter = new Semaphore(4);
@@ -63,7 +62,7 @@ function mapStatusToFriendlyError(status: number): TinyFishApiError {
     return new TinyFishApiError("Daily free limit reached", status);
   }
   if (status === 429) {
-    return new TinyFishApiError("Too many requests, wait a minute", status);
+    return new TinyFishApiError("TinyFish: Too many requests, wait a minute", status);
   }
   if (status === 403) {
     return new TinyFishApiError("Search request blocked by upstream (403)", status);
@@ -89,9 +88,10 @@ async function fetchWithRetry429(
     };
 
     let res = await attempt();
-    if (res.status === 429) {
-      console.warn("[TinyFish] Hit 429 rate limit; retrying once in 3s...");
-      await new Promise((r) => setTimeout(r, RETRY_429_DELAY_MS));
+    for (const delay of [3_000, 6_000]) {
+      if (res.status !== 429) break;
+      console.warn(`[TinyFish] Hit 429 rate limit; retrying in ${delay / 1000}s...`);
+      await new Promise((r) => setTimeout(r, delay));
       res = await attempt();
     }
 
